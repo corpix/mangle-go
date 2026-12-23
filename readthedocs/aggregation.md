@@ -135,8 +135,8 @@ project_with_developers(ProjectID) ⟸
   project_assignment(ProjectID, _, /software_development, _).
 
 project_without_developers(ProjectID) ⟸
-  project_name(ProjectID, _).
-  !project_with_developers(ProjectID)
+  project_name(ProjectID, _),
+  !project_with_developers(ProjectID).
 ```
 
 Datalog negation is explained elswhere, for now, do note
