@@ -45,6 +45,7 @@ type sourceFragment struct {
 type Interpreter struct {
 	out           io.Writer
 	root          string
+	rl            *readline.Instance
 	store         factstore.FactStoreWithRemove // Combined store (Adapter+Simple)
 	simpleStore   factstore.FactStoreWithRemove // Non-temporal store
 	temporalStore factstore.TemporalFactStore
@@ -66,9 +67,20 @@ type Interpreter struct {
 
 // New returns a new interpreter.
 func New(out io.Writer, root string, stats []string) *Interpreter {
+	home, _ := os.UserHomeDir()
+	historyFile := filepath.Join(home, ".mangle_history")
+	rl, err := readline.NewEx(&readline.Config{
+		Prompt:      normalPrompt,
+		HistoryFile: historyFile,
+		HistoryLimit: 500,
+	})
+	if err != nil {
+		rl = nil
+	}
 	i := &Interpreter{
 		out:             out,
 		root:            root,
+		rl:              rl,
 		simpleStore:     factstore.NewSimpleInMemoryStore(),
 		temporalStore:   factstore.NewTemporalStore(),
 		src:             nil,
@@ -94,6 +106,17 @@ func (i *Interpreter) updateCombinedStore() {
 // AddPostProcessor adds a post processing function that is called after evaluation.
 func (i *Interpreter) AddPostProcessor(postProcessor func(store factstore.FactStore) error) {
 	i.postProcessors = append(i.postProcessors, postProcessor)
+}
+
+// readLine reads a line from the user, using the persistent readline instance
+// when available (with history support), falling back to a fresh instance per
+// call otherwise.
+func (i *Interpreter) readLine(prompt string) (string, error) {
+	if i.rl != nil {
+		i.rl.SetPrompt(prompt)
+		return i.rl.Readline()
+	}
+	return nextLineWithPrompt(prompt)
 }
 
 const (
@@ -349,8 +372,11 @@ func (i *Interpreter) ShowHelp() {
 func (i *Interpreter) Loop() error {
 	i.ShowHelp()
 	for {
-		line, err := nextLine()
+		line, err := i.readLine(normalPrompt)
 		if err != nil {
+			if i.rl != nil {
+				i.rl.Close()
+			}
 			return err
 		}
 		switch {
@@ -379,8 +405,11 @@ func (i *Interpreter) Loop() error {
 			savedBuffer := i.buffer
 			clauseText := line
 			for !strings.HasSuffix(clauseText, ".") && !strings.HasSuffix(clauseText, "!") {
-				nextLine, err := nextLineWithPrompt(continuedPrompt)
+				nextLine, err := i.readLine(continuedPrompt)
 				if err != nil {
+					if i.rl != nil {
+						i.rl.Close()
+					}
 					return err
 				}
 				// Add next line, with a newline to support comments.
