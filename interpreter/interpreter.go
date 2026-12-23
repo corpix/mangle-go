@@ -289,7 +289,7 @@ func (i *Interpreter) Define(clauseText string) error {
 	// like supporting removal of a particular clause. This would
 	// require retracting the associated facts from the store, though,
 	// which is currently not supported.
-	buffer := i.buffer + clauseText
+	buffer := i.buffer + "\n" + clauseText
 	unit, err := parse.Unit(strings.NewReader(buffer))
 	if err != nil {
 		return fmt.Errorf("parsing failed: %v", err)
