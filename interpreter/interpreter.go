@@ -67,20 +67,9 @@ type Interpreter struct {
 
 // New returns a new interpreter.
 func New(out io.Writer, root string, stats []string) *Interpreter {
-	home, _ := os.UserHomeDir()
-	historyFile := filepath.Join(home, ".mangle_history")
-	rl, err := readline.NewEx(&readline.Config{
-		Prompt:      normalPrompt,
-		HistoryFile: historyFile,
-		HistoryLimit: 500,
-	})
-	if err != nil {
-		rl = nil
-	}
 	i := &Interpreter{
 		out:             out,
 		root:            root,
-		rl:              rl,
 		simpleStore:     factstore.NewSimpleInMemoryStore(),
 		temporalStore:   factstore.NewTemporalStore(),
 		src:             nil,
@@ -90,6 +79,19 @@ func New(out io.Writer, root string, stats []string) *Interpreter {
 		postProcessors:  nil,
 	}
 	i.updateCombinedStore()
+
+	home, _ := os.UserHomeDir()
+	historyFile := filepath.Join(home, ".mangle_history")
+	rl, err := readline.NewEx(&readline.Config{
+		Prompt:      normalPrompt,
+		HistoryFile: historyFile,
+		HistoryLimit: 500,
+		AutoComplete: &completer{i: i},
+	})
+	if err != nil {
+		rl = nil
+	}
+	i.rl = rl
 	return i
 }
 
