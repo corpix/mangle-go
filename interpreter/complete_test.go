@@ -90,3 +90,51 @@ func TestCompleterFnFunction(t *testing.T) {
 		t.Errorf("expected fn:sum completion, got %v", result)
 	}
 }
+
+func TestCompleterDotType(t *testing.T) {
+	c := testCompleter(t)
+	// ".Pa" -> ".Pair"
+	result, length := c.Do([]rune(".Pa"), 3)
+	if length != 3 {
+		t.Errorf("expected length 3 (cursor pos), got %d", length)
+	}
+	found := false
+	for _, r := range result {
+		if string(r) == "ir" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected '.Pair' completion for '.Pa', got %v", result)
+	}
+}
+
+func TestCompleterDotTypeList(t *testing.T) {
+	c := testCompleter(t)
+	// ".L" -> ".List" (and maybe other .L* names)
+	result, _ := c.Do([]rune(".L"), 2)
+	found := false
+	for _, r := range result {
+		if string(r) == "ist" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected '.List' completion for '.L', got %v", result)
+	}
+}
+
+func TestCompleterDotTypeAfterBracket(t *testing.T) {
+	c := testCompleter(t)
+	// "bound [.Pa" -> ".Pair"
+	result, _ := c.Do([]rune("bound [.Pa"), 10)
+	found := false
+	for _, r := range result {
+		if string(r) == "ir" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected '.Pair' completion after '[.', got %v", result)
+	}
+}

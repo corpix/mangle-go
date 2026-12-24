@@ -16,10 +16,32 @@ var commandNames = []string{
 	"::help",
 }
 
+// dotTypeNames are the dot-prefixed type expressions usable in Decl bounds.
+// Each `.X` is parsed as `fn:X` internally (see parse.VisitDotType).
+// Inferred from symbols package rather than hardcoded strings.
+var dotTypeNames []string
+
+func init() {
+	syms := []ast.FunctionSym{
+		symbols.PairType, symbols.TupleType, symbols.OptionType,
+		symbols.ListType, symbols.MapType, symbols.StructType,
+		symbols.UnionType, symbols.SingletonType, symbols.TaggedUnionType,
+		symbols.FunType, symbols.RelType,
+		symbols.Optional, // fn:opt -> .opt
+	}
+	dotTypeNames = make([]string, 0, len(syms))
+	for _, s := range syms {
+		name := strings.TrimPrefix(s.Symbol, "fn:")
+		dotTypeNames = append(dotTypeNames, "."+name)
+	}
+	sort.Strings(dotTypeNames)
+}
+
 // completer implements readline.AutoCompleter for the Mangle interpreter.
 // It completes:
 //   - meta-commands (::load, ::show, ::pop, ::help) at the start of a line
 //   - predicate names after a leading "?" (e.g. ?te -> ?teacher)
+//   - dot-prefixed type expressions (e.g. .Pa -> .Pair)
 //   - predicate names and fn:* built-in functions elsewhere (rule bodies/heads)
 type completer struct {
 	i *Interpreter
@@ -48,7 +70,7 @@ func (c *completer) Do(line []rune, pos int) (newLine [][]rune, length int) {
 		// Meta-command at start of line: complete ::load, ::show, ::pop, ::help.
 		return completeCandidates(prefix, commandNames), pos
 
-	case wordStart > 0 && input[wordStart-1] == '?':
+	case strings.HasPrefix(prefix, "?"):
 		// Predicate after "?". Match predicate names against text after "?".
 		predPrefix := prefix
 		var result [][]rune
@@ -64,6 +86,12 @@ func (c *completer) Do(line []rune, pos int) (newLine [][]rune, length int) {
 			return string(result[i]) < string(result[j])
 		})
 		return result, pos
+
+	case wordStart > 0 && input[wordStart-1] == '.':
+		// Dot-prefixed type expression: complete .Pair, .List, .Struct, etc.
+		// The current word is the text after the dot (e.g. "Pa" in ".Pa").
+		dotPrefix := "." + prefix
+		return completeCandidates(dotPrefix, dotTypeNames), pos
 
 	default:
 		// Predicate names and fn:* built-in functions.
