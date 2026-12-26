@@ -64,41 +64,10 @@ type engine struct {
 	predToDecl         map[ast.PredicateSym]*ast.Decl
 	stats              Stats
 	options            EvalOptions
+	externalLookups    map[uint64][]externalLookup
 	// premiseOrders collects, across strata, the rules evaluated in a
 	// different order than written.
 	premiseOrders *[]PremiseOrder
-}
-
-// ExternalPredicateCallback is used to query external data sources.
-//
-// An atom `mydb(input1, ..., inputN, OutputVar1, ..., OutputVarN)` is evaluated
-// as follows:
-//   - the engine checks whether the fact store contains any facts
-//     of the shape `mydb(input1, ..., inputN, _, ..., _)`. If so, we
-//     use those for evaluation.
-//   - if no facts were found, the engine calls `ShouldQuery(input1, ..., inputN)`
-//     if false, evaluation continues.
-//   - if true, the engine calls `Query(input1, ..., inputN, filter1, ..., filterM)`
-//     and expects outputs callback. Every output tuple gets added
-//     as `mydb(input1, ..., inputN, output1, ..., outputN)`
-//     fact to the store, and continues evaluation.
-//     if ExecuteQuery returns an error, evaluation fails with that error.
-//
-// If tuples (input1, ..., inputN) are known to yield empty results, the
-// implementation can keep track of that and prevent an unnecessary
-// call to `ExecuteQuery`.
-// filters contains the arguments that are output positions which are either
-// variables or constants that are used to match the position (filters proper).
-// The implementation may use the constant filter arguments for filter-pushdown,
-// but is also free to ignore them. In any case, when constant filter arguments
-// are present, only matching facts will be added to the store.
-type ExternalPredicateCallback interface {
-	// If true, the engine will pass any subgoals of the clause that mention output variables
-	// to ExecuteQuery. Otherwise, the pushdown argument will be empty.
-	ShouldPushdown() bool
-	ShouldQuery(inputs []ast.Constant, filters []ast.BaseTerm, pushdown []ast.Term) bool
-	ExecuteQuery(inputs []ast.Constant, filters []ast.BaseTerm, pushdown []ast.Term,
-		cb func([]ast.BaseTerm)) error
 }
 
 // EvalOptions are used to configure the evaluation.
@@ -256,6 +225,7 @@ func EvalStratifiedProgramWithStats(programInfo *analysis.ProgramInfo,
 		predToDecl:         predToDecl,
 		stats:              stats,
 		options:            opts,
+		externalLookups:    make(map[uint64][]externalLookup),
 		premiseOrders:      &[]PremiseOrder{},
 	}
 	if err := e.evalStrata(); err != nil {
@@ -331,6 +301,7 @@ func (e *engine) evalStrata() error {
 			predToDecl:         e.predToDecl,
 			stats:              e.stats,
 			options:            e.options,
+			externalLookups:    e.externalLookups,
 			premiseOrders:      e.premiseOrders,
 		}
 		if err := e.eval(); err != nil {
@@ -872,13 +843,11 @@ func (e *engine) oneStepEvalPremise(premise ast.Term, subst unionfind.UnionFind,
 	switch p := premise.(type) {
 	case ast.Atom:
 		if ext, ok := e.options.externalPredicates[p.Predicate]; ok {
-			// We may make an external call and add a whole bunch of facts as side-effect.
-			// This will be transparent to the rest of evaluation.
-			decl := e.predToDecl[p.Predicate]
-			if decl == nil {
-				return nil, fmt.Errorf("no decl for predicate %v", p.Predicate)
+			context := e.newContext()
+			mode, err := context.externalMode(p.Predicate)
+			if err != nil {
+				return nil, err
 			}
-			mode := decl.Modes()[0]
 			// Apply the current substitution so that input arguments which
 			// are variables bound by earlier premises become constants
 			// before the callback is invoked.
@@ -890,11 +859,7 @@ func (e *engine) oneStepEvalPremise(premise ast.Term, subst unionfind.UnionFind,
 			if ext.ShouldPushdown() {
 				pushdown = getPushdown(substP, mode, clause, subst)
 			}
-			err = e.newContext().EvalExternalQuery(
-				substP, mode, ext, pushdown, func(fact ast.Atom) error {
-					e.store.Add(fact)
-					return nil
-				})
+			err = context.loadExternal(substP, mode, ext, pushdown)
 			if err != nil {
 				return nil, err
 			}
@@ -915,7 +880,7 @@ func (e *engine) oneStepEvalPremise(premise ast.Term, subst unionfind.UnionFind,
 		return premiseAtom(p, lookupFn, subst)
 
 	case ast.NegAtom:
-		return premiseNegAtom(p.Atom, e.store, subst)
+		return e.newContext().EvalPremise(p, subst)
 
 	case ast.Eq:
 		return premiseEq(p.Left, p.Right, subst)
@@ -947,7 +912,7 @@ func (e *engine) oneStepEvalPremise(premise ast.Term, subst unionfind.UnionFind,
 
 func (e *engine) newContext() QueryContext {
 	return QueryContext{PredToRules: e.predToRules, PredToDecl: e.predToDecl, Store: e.store,
-		ExternalPredicates: e.options.externalPredicates}
+		ExternalPredicates: e.options.externalPredicates, externalLookups: e.externalLookups}
 }
 
 func getPushdown(premise ast.Atom, mode []ast.ArgMode, clause ast.Clause, subst unionfind.UnionFind) []ast.Term {
@@ -969,10 +934,11 @@ func getPushdown(premise ast.Atom, mode []ast.ArgMode, clause ast.Clause, subst 
 		if _, ok := subgoal.(ast.Atom); ok {
 			subgoal = subgoal.ApplySubst(subst)
 			freeVars := make(map[ast.Variable]bool)
-			ast.AddVars(premise, freeVars)
+			ast.AddVars(subgoal, freeVars)
 			for _, v := range outputVars {
 				if freeVars[v] {
 					pushdown = append(pushdown, subgoal)
+					break
 				}
 			}
 		}
