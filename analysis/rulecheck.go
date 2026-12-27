@@ -16,6 +16,7 @@ package analysis
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
@@ -53,6 +54,17 @@ func variablesForArgMode(atom ast.Atom, mode ast.Mode, mask ast.ArgMode) []ast.V
 // - is unified (via an equality) with a constant or bound variable.
 // Also checks that every function application expression has the right number of arguments.
 func (a *Analyzer) CheckRule(clause ast.Clause) error {
+	return a.checkRule(clause, false)
+}
+
+func (a *Analyzer) checkRule(clause ast.Clause, static bool) error {
+	declaration := func(sym ast.PredicateSym) (ast.Decl, bool) {
+		decl, ok := a.decl[sym]
+		if !ok && static {
+			decl, ok = a.extraPredicates[sym]
+		}
+		return decl, ok
+	}
 	clause = clause.ReplaceWildcards()
 	var (
 		boundVars = make(map[ast.Variable]bool)
@@ -62,7 +74,7 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 	ast.AddVars(clause.Head, headVars)
 	ast.AddVars(clause.Head, seenVars)
 	// Check that if the head predicate is temporal, the clause has a temporal annotation.
-	if decl, ok := a.decl[clause.Head.Predicate]; ok {
+	if decl, ok := declaration(clause.Head.Predicate); ok {
 		if (decl.IsTemporal() || decl.IsMaybeTemporal()) && clause.HeadTime == nil {
 			return fmt.Errorf("temporal predicate %v defined without temporal annotation", clause.Head.Predicate)
 		}
@@ -80,7 +92,7 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 	}
 	uf := unionfind.New()
 
-	if decl, ok := a.decl[clause.Head.Predicate]; ok {
+	if decl, ok := declaration(clause.Head.Predicate); ok {
 
 		mode := unifyModes(decl.Modes())
 		for _, v := range variablesForArgMode(clause.Head, mode, ast.ArgModeInput) {
@@ -99,8 +111,16 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 				// This is after rewriting, so we can assume that evaluation proceeds left-to-right,
 				// we only need to check that variables have been bound by some earlier subgoal.
 				if !p.Predicate.IsBuiltin() {
-					if decl, ok := a.decl[p.Predicate]; ok && len(decl.Modes()) > 0 {
-						for _, v := range variablesForArgMode(p, unifyModes(decl.Modes()), ast.ArgModeOutput|ast.ArgModeInputOutput) {
+					if decl, ok := declaration(p.Predicate); ok && len(decl.Modes()) > 0 {
+						modes := decl.Modes()
+						if static {
+							var err error
+							modes, err = applicableModes(modes, p, boundVars)
+							if err != nil {
+								return err
+							}
+						}
+						for _, v := range variablesForArgMode(p, unifyModes(modes), ast.ArgModeOutput|ast.ArgModeInputOutput) {
 							boundVars[v] = true
 						}
 					} else {
@@ -108,7 +128,7 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 					}
 
 					// Validate that if the predicate is temporal, it is not used as a bare atom here.
-					if decl, ok := a.decl[p.Predicate]; ok {
+					if decl, ok := declaration(p.Predicate); ok {
 						if decl.IsTemporal() || decl.IsMaybeTemporal() {
 							return fmt.Errorf("temporal predicate %v used without temporal annotation", p.Predicate)
 						}
@@ -138,7 +158,7 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 
 					// Validate that the predicate is temporal
 					if !atom.Predicate.IsBuiltin() {
-						if decl, ok := a.decl[atom.Predicate]; ok {
+						if decl, ok := declaration(atom.Predicate); ok {
 							if !decl.IsTemporal() && !decl.IsMaybeTemporal() {
 								return fmt.Errorf("predicate %v is not declared temporal but used with temporal annotation in %v", atom.Predicate, p)
 							}
@@ -327,6 +347,22 @@ func (a *Analyzer) CheckRule(clause ast.Clause) error {
 	return nil
 }
 
+func applicableModes(modes []ast.Mode, goal ast.Atom, boundVars map[ast.Variable]bool) ([]ast.Mode, error) {
+	var applicable []ast.Mode
+	var firstErr error
+	for _, mode := range modes {
+		if err := mode.Check(goal, boundVars); err == nil {
+			applicable = append(applicable, mode)
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if len(applicable) == 0 {
+		return nil, firstErr
+	}
+	return applicable, nil
+}
+
 func hasMultipleTransforms(clause ast.Clause) bool {
 	return clause.Transform != nil && clause.Transform.Next != nil
 }
@@ -412,6 +448,7 @@ func (a *Analyzer) checkPredicates(clause ast.Clause) error {
 			}
 		}
 		if len(arities) > 0 {
+			slices.Sort(arities)
 			return fmt.Errorf(
 				"in clause %q: predicate %s called with %d arguments, but available arities are: %v",
 				clause, sym.Symbol, sym.Arity, arities)
@@ -435,15 +472,15 @@ func (a *Analyzer) checkVisibility(clause ast.Clause) error {
 			// No decl found. Assume public visibility.
 			return nil
 		}
-		// Predicates defined in the same package are visible.
-		if pkg == d.PackageID() {
-			return nil
-		}
-		if !d.Visible() {
+		if !predicateVisible(pkg, d) {
 			return fmt.Errorf("predicate %q is not public", sym)
 		}
 		return nil
 	}, clause)
+}
+
+func predicateVisible(pkg string, decl ast.Decl) bool {
+	return pkg == decl.PackageID() || decl.Visible()
 }
 
 func (a *Analyzer) checkExprArity(arg ast.BaseTerm) error {

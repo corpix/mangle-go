@@ -19,12 +19,12 @@ package analysis
 import (
 	"fmt"
 
-	"go.uber.org/multierr"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/functional"
 	"codeberg.org/TauCeti/mangle-go/packages"
 	"codeberg.org/TauCeti/mangle-go/parse"
 	"codeberg.org/TauCeti/mangle-go/symbols"
+	"go.uber.org/multierr"
 )
 
 // BoundsCheckingMode represents a mode for bounds checking.
@@ -163,40 +163,54 @@ func byName(decls map[ast.PredicateSym]ast.Decl) map[string]ast.Decl {
 
 // New creates a new analyzer based on declarations and extra predicates.
 func New(extraPredicates map[ast.PredicateSym]ast.Decl, decls []ast.Decl, boundsChecking BoundsCheckingMode) (*Analyzer, error) {
+	analyzer, _, err := newAnalyzer(extraPredicates, decls, boundsChecking)
+	return analyzer, err
+}
+
+func newAnalyzer(extraPredicates map[ast.PredicateSym]ast.Decl, decls []ast.Decl, boundsChecking BoundsCheckingMode) (*Analyzer, int, error) {
 	extraByName := byName(extraPredicates)
 	declMap := make(map[ast.PredicateSym]ast.Decl)
-	for _, decl := range decls {
+	for i, decl := range decls {
 		pred := decl.DeclaredAtom.Predicate
 		if pred == symbols.Package || pred == symbols.Use {
 			continue
 		}
 		if existing, ok := declMap[pred]; ok {
-			return nil, fmt.Errorf("predicate %v declared more than once, previous was %v", pred, existing)
+			return nil, i, fmt.Errorf("predicate %v declared more than once, previous was %v", pred, existing)
 		}
 		declMap[pred] = decl
 
-		if extraDecl, ok := extraByName[pred.Symbol]; ok {
+		extraDecl, ok := extraPredicates[pred]
+		if !ok {
+			extraDecl, ok = extraByName[pred.Symbol]
+		}
+		if ok {
 			// We have a user declaration for a symbol that is also known via extraPredicates.
 			if !extraDecl.IsSynthetic() {
-				return nil, fmt.Errorf("cannot redeclare %v, previous Decl %v", decl, extraDecl)
+				return nil, i, fmt.Errorf("cannot redeclare %v, previous Decl %v", decl, extraDecl)
 			}
 			// We can override a synthetic decl, but arity should still match.
 			if extraDecl.DeclaredAtom.Predicate.Arity != pred.Arity {
-				return nil, fmt.Errorf("declared arity %v conflicts with extra decl %v", decl, extraDecl)
+				return nil, i, fmt.Errorf("declared arity %v conflicts with extra decl %v", decl, extraDecl)
 			}
 			// Override the synthetic decl with the one we were requested to use.
 			delete(extraPredicates, pred)
 		}
 	}
-	return &Analyzer{extraPredicates, nil /* extraFunctions */, declMap, boundsChecking}, nil
+	return &Analyzer{extraPredicates, nil /* extraFunctions */, declMap, boundsChecking}, -1, nil
 }
 
 // EnsureDecl ensures that every predicate in the program is declared.
 // It also ensures consistency of temporal usage.
 func (a *Analyzer) EnsureDecl(clauses []ast.Clause) error {
+	_, err := a.ensureDecl(clauses)
+	return err
+}
+
+func (a *Analyzer) ensureDecl(clauses []ast.Clause) (int, error) {
 	extraByName := byName(a.extraPredicates)
 	declByName := byName(a.decl)
-	for _, c := range clauses {
+	for i, c := range clauses {
 		pred := c.Head.Predicate
 		name := pred.Symbol
 		// Check that the name was not defined previously (in a separate source).
@@ -205,10 +219,10 @@ func (a *Analyzer) EnsureDecl(clauses []ast.Clause) error {
 			if decl.IsExtensional() && len(c.Premises) == 0 {
 				continue
 			}
-			return fmt.Errorf("predicate %v was defined previously %v", decl.DeclaredAtom.Predicate, decl)
+			return i, fmt.Errorf("predicate %v was defined previously %v", decl.DeclaredAtom.Predicate, decl)
 		}
 		if decl, ok := extraByName[name]; ok { // different arity
-			return fmt.Errorf(
+			return i, fmt.Errorf(
 				"predicate %v was defined previously", decl.DeclaredAtom.Predicate)
 		}
 
@@ -219,14 +233,14 @@ func (a *Analyzer) EnsureDecl(clauses []ast.Clause) error {
 			// If we have an existing declaration, check for temporal consistency
 			if c.HeadTime != nil && !c.HeadTime.IsEternal() {
 				if !decl.IsTemporal() && !decl.IsMaybeTemporal() {
-					return fmt.Errorf("predicate %v is not declared temporal but used with temporal annotation in %v", pred, c)
+					return i, fmt.Errorf("predicate %v is not declared temporal but used with temporal annotation in %v", pred, c)
 				}
 			}
 			continue
 		}
 		// Check that the name was not defined in the same source with a different arity.
 		if decl, ok := declByName[name]; ok {
-			return fmt.Errorf("%v does not match arity of %v", c.Head, decl.DeclaredAtom)
+			return i, fmt.Errorf("%v does not match arity of %v", c.Head, decl.DeclaredAtom)
 		}
 
 		var (
@@ -239,7 +253,7 @@ func (a *Analyzer) EnsureDecl(clauses []ast.Clause) error {
 			synthDecl = ast.NewSyntheticDeclFromSym(pred)
 		}
 		if err != nil {
-			return err
+			return i, err
 		}
 
 		// If this is a synthetic declaration and we have a temporal annotation,
@@ -251,7 +265,7 @@ func (a *Analyzer) EnsureDecl(clauses []ast.Clause) error {
 		a.decl[pred] = synthDecl
 		declByName[pred.Symbol] = a.decl[pred]
 	}
-	return nil
+	return -1, nil
 }
 
 // Analyze identifies the extensional and intensional predicates of a program, checks every rule and that
@@ -260,33 +274,7 @@ func (a *Analyzer) Analyze(program []ast.Clause) (*ProgramInfo, error) {
 	if err := a.EnsureDecl(program); err != nil {
 		return nil, err
 	}
-	// Resolve MaybeTemporal descriptors to Temporal.
-	for sym, decl := range a.decl {
-		if decl.IsMaybeTemporal() {
-			newDescr := make([]ast.Atom, 0, len(decl.Descr))
-			temporalAtom := ast.NewAtom(ast.DescrTemporal)
-			maybeTemporalAtom := ast.NewAtom(ast.DescrMaybeTemporal)
-			for _, d := range decl.Descr {
-				if !d.Equals(maybeTemporalAtom) {
-					newDescr = append(newDescr, d)
-				}
-			}
-			newDescr = append(newDescr, temporalAtom)
-			decl.Descr = newDescr
-			a.decl[sym] = decl
-		}
-	}
-	globalDecls := make(map[ast.PredicateSym]ast.Decl)
-	for p, d := range a.extraPredicates {
-		globalDecls[p] = d
-	}
-	for p, d := range a.decl {
-		globalDecls[p] = d
-		if errs := CheckDecl(d); errs != nil {
-			return nil, multierr.Combine(errs...)
-		}
-	}
-	desugaredDecls, err := symbols.CheckAndDesugar(globalDecls)
+	desugaredDecls, _, err := a.prepareDeclarations(nil)
 	if err != nil {
 		return nil, err
 	}
@@ -297,23 +285,7 @@ func (a *Analyzer) Analyze(program []ast.Clause) (*ProgramInfo, error) {
 	var rules []ast.Clause
 	rulesMap := make(map[ast.PredicateSym][]ast.Clause)
 	for _, clause := range program {
-		clause = RewriteClause(desugaredDecls, clause)
-
-		// Normalize TemporalAtom to TemporalLiteral (or bare Atom) for consistent analysis
-		if clause.Premises != nil {
-			for i, premise := range clause.Premises {
-				if ta, ok := premise.(ast.TemporalAtom); ok {
-					if ta.Interval == nil {
-						clause.Premises[i] = ta.Atom
-					} else {
-						clause.Premises[i] = ast.TemporalLiteral{
-							Literal:  ta.Atom,
-							Interval: ta.Interval,
-						}
-					}
-				}
-			}
-		}
+		clause = rewriteForAnalysis(desugaredDecls, clause)
 
 		// Check each rule.
 		if err := a.CheckRule(clause); err != nil {
@@ -381,4 +353,81 @@ func (a *Analyzer) Analyze(program []ast.Clause) (*ProgramInfo, error) {
 	}
 
 	return &programInfo, nil
+}
+
+// prepareDeclarations promotes implicit temporal declarations and validates all
+// bounds. With a reporter, collect declaration-level errors before desugaring.
+func (a *Analyzer) prepareDeclarations(report func(ast.PredicateSym, error)) (map[ast.PredicateSym]*ast.Decl, bool, error) {
+	// Resolve MaybeTemporal descriptors to Temporal.
+	for sym, decl := range a.decl {
+		if decl.IsMaybeTemporal() {
+			newDescr := make([]ast.Atom, 0, len(decl.Descr))
+			temporalAtom := ast.NewAtom(ast.DescrTemporal)
+			maybeTemporalAtom := ast.NewAtom(ast.DescrMaybeTemporal)
+			for _, d := range decl.Descr {
+				if !d.Equals(maybeTemporalAtom) {
+					newDescr = append(newDescr, d)
+				}
+			}
+			newDescr = append(newDescr, temporalAtom)
+			decl.Descr = newDescr
+			a.decl[sym] = decl
+		}
+	}
+	globalDecls := make(map[ast.PredicateSym]ast.Decl)
+	for p, d := range a.extraPredicates {
+		globalDecls[p] = d
+	}
+	for p, d := range a.decl {
+		globalDecls[p] = d
+		if report == nil {
+			if errs := CheckDecl(d); len(errs) != 0 {
+				return nil, true, multierr.Combine(errs...)
+			}
+		}
+	}
+	if report != nil {
+		var invalid bool
+		for _, pred := range sortedPredicates(globalDecls) {
+			decl := globalDecls[pred]
+			checker := declChecker{decl: decl, allowPredicateBounds: true}
+			for _, err := range checker.check() {
+				report(pred, err)
+				invalid = true
+			}
+			for _, mode := range decl.Modes() {
+				if len(mode) != pred.Arity {
+					report(pred, fmt.Errorf("mode %v does not match the arity of %v", mode, pred))
+					invalid = true
+				}
+			}
+		}
+		if invalid {
+			return nil, true, nil
+		}
+	}
+	desugaredDecls, err := symbols.CheckAndDesugar(globalDecls)
+	return desugaredDecls, false, err
+}
+
+func rewriteForAnalysis(decls map[ast.PredicateSym]*ast.Decl, clause ast.Clause) ast.Clause {
+	clause = RewriteClause(decls, clause)
+
+	// Normalize TemporalAtom to TemporalLiteral (or bare Atom) for consistent analysis
+	if clause.Premises != nil {
+		for i, premise := range clause.Premises {
+			if ta, ok := premise.(ast.TemporalAtom); ok {
+				if ta.Interval == nil {
+					clause.Premises[i] = ta.Atom
+				} else {
+					clause.Premises[i] = ast.TemporalLiteral{
+						Literal:  ta.Atom,
+						Interval: ta.Interval,
+					}
+				}
+			}
+		}
+	}
+
+	return clause
 }

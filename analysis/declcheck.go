@@ -18,16 +18,18 @@ import (
 	"fmt"
 
 	"codeberg.org/TauCeti/mangle-go/ast"
+	"codeberg.org/TauCeti/mangle-go/packages"
 	"codeberg.org/TauCeti/mangle-go/symbols"
 )
 
 type declChecker struct {
-	decl ast.Decl
-	errs []error
+	decl                 ast.Decl
+	errs                 []error
+	allowPredicateBounds bool
 }
 
 func newDeclChecker(decl ast.Decl) *declChecker {
-	return &declChecker{decl, nil}
+	return &declChecker{decl: decl}
 }
 
 // CheckDecl performs context-free checks to see whether a decl is well-formed.
@@ -109,6 +111,9 @@ func (c *declChecker) checkBound(p ast.Atom, boundDecl ast.BoundDecl) {
 	}
 	for i, bound := range boundDecl.Bounds {
 		if err := symbols.WellformedBound(bound); err != nil {
+			if _, reference := packages.BoundReference(bound); c.allowPredicateBounds && reference {
+				continue
+			}
 			c.errs = append(c.errs, fmt.Errorf("in decl %v: the bound for argument %d must be parseable as predicate name: %v (%w)", p, i, bound, err))
 		}
 	}

@@ -131,7 +131,7 @@ var (
 		symbols.StringConcatenate: symbols.NewFunType(
 			ast.StringBound /* <= */, ast.AnyBound),
 		symbols.StringReplace: symbols.NewFunType(
-			ast.StringBound /* <= */, ast.StringBound),
+			ast.StringBound /* <= */, ast.StringBound, ast.StringBound, ast.StringBound, ast.NumberBound),
 		symbols.StructGet:       symbols.NewFunType(ast.AnyBound /* <= */, ast.AnyBound, ast.NameBound),
 		symbols.NumberToString:  symbols.NewFunType(ast.StringBound /* <= */, ast.NumberBound),
 		symbols.Float64ToString: symbols.NewFunType(ast.StringBound /* <= */, ast.Float64Bound),

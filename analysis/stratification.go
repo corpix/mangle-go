@@ -40,12 +40,17 @@ type Program struct {
 	Rules []ast.Clause
 }
 
-func makeDepGraph(program Program) depGraph {
+func makeDepGraph(program Program, temporal bool) depGraph {
 	dep := make(depGraph)
 	for _, rule := range program.Rules {
 		s := rule.Head.Predicate
 		dep.initNode(s)
 		for _, premise := range rule.Premises {
+			if temporal {
+				if literal, ok := premise.(ast.TemporalLiteral); ok {
+					premise = literal.Literal
+				}
+			}
 			switch p := premise.(type) {
 			case ast.Atom:
 				if _, ok := builtin.Predicates[p.Predicate]; ok {
@@ -77,7 +82,11 @@ func makeDepGraph(program Program) depGraph {
 // into strata (layers) such that each layer only depends on the
 // evaluation of negated atoms for idb predicates in lower layers.
 func Stratify(program Program) ([]Nodeset, map[ast.PredicateSym]int, error) {
-	dep := makeDepGraph(program)
+	return stratify(program, false)
+}
+
+func stratify(program Program, temporal bool) ([]Nodeset, map[ast.PredicateSym]int, error) {
+	dep := makeDepGraph(program, temporal)
 	strata := dep.sccs()
 	predToStratum := make(map[ast.PredicateSym]int)
 	for i, c := range strata {

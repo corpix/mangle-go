@@ -17,6 +17,7 @@ package packages
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"bitbucket.org/creachadair/stringset"
@@ -77,118 +78,163 @@ func (p *Package) declarationMappings() (stringset.Set, map[ast.PredicateSym]boo
 	return usedPackages, definedIdentifier, nil
 }
 
-// Decls returns Decls of the package with rewritten identifiers.
-func (p *Package) Decls() ([]ast.Decl, error) {
-	usedPackages, definedIdentifier, err := p.declarationMappings()
+// Resolver qualifies source symbols using the definitions and imports of one
+// merged package. Treat it as a snapshot of the package at construction time.
+type Resolver struct {
+	name    string
+	defined map[ast.PredicateSym]bool
+	used    stringset.Set
+}
+
+// Resolver builds the name context shared by package rewriting and tooling.
+func (p *Package) Resolver() (*Resolver, error) {
+	used, defined, err := p.declarationMappings()
 	if err != nil {
 		return nil, err
 	}
+	return &Resolver{name: p.Name, defined: defined, used: used}, nil
+}
 
+// Definition qualifies a declaration or clause head in this package.
+func (r *Resolver) Definition(sym ast.PredicateSym) ast.PredicateSym {
+	if r.name != "" {
+		sym.Symbol = r.name + "." + sym.Symbol
+	}
+	return sym
+}
+
+// Reference qualifies a predicate reference. It checks imports but leaves
+// declaration existence and visibility to semantic analysis.
+func (r *Resolver) Reference(sym ast.PredicateSym) (ast.PredicateSym, error) {
+	if r.defined[sym] {
+		return r.Definition(sym), nil
+	}
+	if !r.imported(sym.Symbol) {
+		return sym, fmt.Errorf("in package %q, 'Use' declaration for %v not found", r.name, sym)
+	}
+	return sym, nil
+}
+
+func (r *Resolver) imported(name string) bool {
+	i := strings.LastIndex(name, ".")
+	return i == -1 || r.used.Contains(name[:i])
+}
+
+// BoundReference identifies a declaration bound that names a unary predicate.
+func BoundReference(term ast.BaseTerm) (ast.PredicateSym, bool) {
+	c, ok := term.(ast.Constant)
+	if !ok || c.Type != ast.StringType || symbols.WellformedBound(c) == nil {
+		return ast.PredicateSym{}, false
+	}
+	name, err := c.StringValue()
+	return ast.PredicateSym{Symbol: name, Arity: 1}, err == nil
+}
+
+// RewriteDecl qualifies a source declaration and its predicate bounds.
+// The returned declaration may share unchanged subtrees with the input.
+func (r *Resolver) RewriteDecl(decl ast.Decl) (ast.Decl, error) {
+	decl.DeclaredAtom.Predicate = r.Definition(decl.DeclaredAtom.Predicate)
+	decl.Bounds = slices.Clone(decl.Bounds)
+	for i, bd := range decl.Bounds {
+		decl.Bounds[i].Bounds = slices.Clone(bd.Bounds)
+		for j, b := range bd.Bounds {
+			if sym, ok := BoundReference(b); ok {
+				if r.defined[sym] {
+					if r.name != "" {
+						decl.Bounds[i].Bounds[j] = ast.String(r.Definition(sym).Symbol)
+					}
+				} else if !r.imported(sym.Symbol) {
+					return ast.Decl{}, fmt.Errorf("in package %q, 'Use' declaration for %v not found", r.name, sym.Symbol)
+				}
+			} else if c, ok := b.(ast.Constant); ok && c.Type != ast.StringType && symbols.WellformedBound(c) != nil {
+				return ast.Decl{}, fmt.Errorf("cannot handle bound %v part of %v for decl %v", c, bd, decl.DeclaredAtom.Predicate.Symbol)
+			}
+		}
+	}
+	return decl, nil
+}
+
+// Decls returns declarations with rewritten identifiers.
+func (p *Package) Decls() ([]ast.Decl, error) {
+	r, err := p.Resolver()
+	if err != nil {
+		return nil, err
+	}
 	decls := []ast.Decl{}
 	for _, u := range p.units {
 		for _, decl := range u.Decls {
-			// Skip Package and Import Decls.
-			if decl.DeclaredAtom.Predicate == symbols.Package {
+			if decl.DeclaredAtom.Predicate == symbols.Package || decl.DeclaredAtom.Predicate == symbols.Use {
 				continue
 			}
-			if decl.DeclaredAtom.Predicate == symbols.Use {
-				continue
+			rewritten, err := r.RewriteDecl(decl)
+			if err != nil {
+				return nil, err
 			}
-
-			if p.Name != "" {
-				decl.DeclaredAtom.Predicate.Symbol = fmt.Sprintf("%s.%s", p.Name, decl.DeclaredAtom.Predicate.Symbol)
-			}
-			for i, bd := range decl.Bounds {
-				for j, b := range bd.Bounds {
-					if err := symbols.WellformedBound(b); err == nil { // if no error
-						continue
-					}
-
-					if c, ok := b.(ast.Constant); ok {
-						if c.Type != ast.StringType {
-							return nil, fmt.Errorf("cannot handle bound %v part of %v for decl %v", c, bd, decl.DeclaredAtom.Predicate.Symbol)
-						}
-						sv, err := c.StringValue()
-						if err != nil {
-							return nil, err
-						}
-						if _, ok := definedIdentifier[ast.PredicateSym{Symbol: sv, Arity: 1}]; ok {
-							if p.Name != "" {
-								decl.Bounds[i].Bounds[j] = ast.String(fmt.Sprintf("%s.%s", p.Name, sv))
-							}
-							continue
-						}
-						u := strings.LastIndex(sv, ".")
-						if u == -1 {
-							continue
-						}
-						if !usedPackages.Contains(sv[:u]) {
-							return nil, fmt.Errorf("in package %q, 'Use' declaration for %v not found", p.Name, sv)
-						}
-					}
-				}
-			}
-			decls = append(decls, decl)
+			decls = append(decls, rewritten)
 		}
 	}
 	return decls, nil
 }
 
-func (p *Package) updatedAtom(a ast.Atom, definedIdentifier map[ast.PredicateSym]bool, usedPackages stringset.Set) (ast.Atom, error) {
-	if _, ok := definedIdentifier[a.Predicate]; ok {
-		if p.Name == "" {
-			return a, nil
-		}
-		a.Predicate.Symbol = fmt.Sprintf("%s.%s", p.Name, a.Predicate.Symbol)
-		return a, nil
-	}
-	u := strings.LastIndex(a.Predicate.Symbol, ".")
-	// TODO: We handle this case in the transition stage. We can remove this later and return an error instead.
-	if u == -1 {
-		return a, nil
-	}
-
-	pkgName := a.Predicate.Symbol[:u]
-
-	if !usedPackages.Contains(pkgName) {
-		return ast.Atom{}, fmt.Errorf("in package %q, 'Use' declaration for %v not found", p.Name, a.Predicate)
-	}
-	return a, nil
+// RewriteClause qualifies a clause head and its predicate references, including
+// temporal literals. The returned clause may share unchanged subtrees.
+func (r *Resolver) RewriteClause(clause ast.Clause) (ast.Clause, error) {
+	return r.rewriteClause(clause, true)
 }
 
-// Clauses returns Clauses of the package with rewritten identifiers.
-func (p *Package) Clauses() ([]ast.Clause, error) {
-	clauses := []ast.Clause{}
+func (r *Resolver) rewriteClause(clause ast.Clause, temporal bool) (ast.Clause, error) {
+	clause.Head.Predicate = r.Definition(clause.Head.Predicate)
+	clause.Premises = slices.Clone(clause.Premises)
+	for i, term := range clause.Premises {
+		rewritten, err := r.rewritePremise(term, temporal)
+		if err != nil {
+			return ast.Clause{}, err
+		}
+		clause.Premises[i] = rewritten
+	}
+	return clause, nil
+}
 
-	usedPackages, definedIdentifier, err := p.declarationMappings()
+func (r *Resolver) rewritePremise(term ast.Term, temporal bool) (ast.Term, error) {
+	switch t := term.(type) {
+	case ast.Atom:
+		sym, err := r.Reference(t.Predicate)
+		t.Predicate = sym
+		return t, err
+	case ast.NegAtom:
+		sym, err := r.Reference(t.Atom.Predicate)
+		t.Atom.Predicate = sym
+		return t, err
+	case ast.TemporalAtom:
+		if temporal {
+			sym, err := r.Reference(t.Atom.Predicate)
+			t.Atom.Predicate = sym
+			return t, err
+		}
+	case ast.TemporalLiteral:
+		if temporal {
+			literal, err := r.rewritePremise(t.Literal, false)
+			t.Literal = literal
+			return t, err
+		}
+	}
+	return term, nil
+}
+
+// Clauses returns clauses with rewritten identifiers.
+func (p *Package) Clauses() ([]ast.Clause, error) {
+	r, err := p.Resolver()
 	if err != nil {
 		return nil, err
 	}
-
+	clauses := []ast.Clause{}
 	for _, u := range p.units {
 		for _, clause := range u.Clauses {
-			if p.Name != "" {
-				clause.Head.Predicate.Symbol = fmt.Sprintf("%s.%s", p.Name, clause.Head.Predicate.Symbol)
+			rewritten, err := r.rewriteClause(clause, false)
+			if err != nil {
+				return nil, err
 			}
-			for i, t := range clause.Premises {
-				switch a := t.(type) {
-				case ast.Atom:
-					na, err := p.updatedAtom(a, definedIdentifier, usedPackages)
-					if err != nil {
-						return nil, err
-					}
-					clause.Premises[i] = na
-				case ast.NegAtom:
-					ia, err := p.updatedAtom(a.Atom, definedIdentifier, usedPackages)
-					if err != nil {
-						return nil, err
-					}
-					clause.Premises[i] = ast.NegAtom{Atom: ia}
-				default:
-					continue
-				}
-			}
-			clauses = append(clauses, clause)
+			clauses = append(clauses, rewritten)
 		}
 	}
 	return clauses, nil

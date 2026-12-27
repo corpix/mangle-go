@@ -237,7 +237,7 @@ func IsStructTypeExpression(tpe ast.BaseTerm) bool {
 	return op != nil && op.Symbol == StructType.Symbol
 }
 
-// IsFunTypeExpression returns true if tpe is a UnionType.
+// IsFunTypeExpression returns true if tpe is a FunType.
 func IsFunTypeExpression(tpe ast.BaseTerm) bool {
 	op := typeOp(tpe)
 	return op != nil && op.Symbol == FunType.Symbol
@@ -353,20 +353,27 @@ func StructTypeField(tpe ast.BaseTerm, field ast.Constant) (ast.BaseTerm, error)
 	return nil, fmt.Errorf("no field %v in %v", field, tpe)
 }
 
-// FunTypeResult returns result type of function type.
+// FunTypeResult returns the result type or an error for an invalid function type.
 func FunTypeResult(tpe ast.BaseTerm) (ast.BaseTerm, error) {
-	if debug && !IsFunTypeExpression(tpe) {
+	args := typeArgs(tpe)
+	if !IsFunTypeExpression(tpe) || len(args) == 0 || args[0] == nil {
 		return nil, fmt.Errorf("not a function type expression: %v", tpe)
 	}
-	return typeArgs(tpe)[0], nil
+	return args[0], nil
 }
 
-// FunTypeArgs returns function arguments of function type.
+// FunTypeArgs returns the parameter types or an error for an invalid function type.
 func FunTypeArgs(tpe ast.BaseTerm) ([]ast.BaseTerm, error) {
-	if debug && !IsFunTypeExpression(tpe) {
-		return nil, fmt.Errorf("not a function type expression: %v", tpe)
+	if _, err := FunTypeResult(tpe); err != nil {
+		return nil, err
 	}
-	return typeArgs(tpe)[1:], nil
+	args := typeArgs(tpe)[1:]
+	for _, arg := range args {
+		if arg == nil {
+			return nil, fmt.Errorf("not a function type expression: %v", tpe)
+		}
+	}
+	return args, nil
 }
 
 // UnionTypeArgs returns type arguments of a UnionType.

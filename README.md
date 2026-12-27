@@ -161,6 +161,11 @@ See the [Temporal Reasoning documentation](https://mangle.readthedocs.io/en/late
 
 *   **[From Facts to Theories](https://rebase-conf.org/2025/)**, an invited talk REBASE 2025. [Watch on YouTube](https://youtu.be/UjOEHSZDBH8?si=qAjnkBQfPKMVaOPW).
 
+## Go tooling APIs
+
+See [parsing and analysis for tooling](docs/tooling.md) for source locations,
+partial parses, static checks and built-in metadata.
+
 ## Building & Testing
 
 Get the dependencies (see [go.mod](go.mod)), build the library, run tests:

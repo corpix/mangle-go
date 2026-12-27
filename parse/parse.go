@@ -24,10 +24,10 @@ import (
 	"sync"
 	"time"
 
-	antlr "github.com/antlr4-go/antlr/v4"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/parse/gen"
 	"codeberg.org/TauCeti/mangle-go/symbols"
+	antlr "github.com/antlr4-go/antlr/v4"
 )
 
 var (
@@ -58,19 +58,25 @@ const commentStart = '#'
 // Parser represents an object that can be used for parsing.
 type Parser struct {
 	gen.BaseMangleVisitor
-	input  string
-	lexer  *gen.MangleLexer
-	parser *gen.MangleParser
-	errors *errorsList
+	input    string
+	lexer    *gen.MangleLexer
+	parser   *gen.MangleParser
+	errors   *errorsList
+	onSyntax func(antlr.Recognizer, any, int, int, string)
+	values   map[antlr.ParseTree]any
 }
 
 // Holds errors.
 type errorsList struct {
 	errors []Error
+	onAdd  func(string, int, int)
 }
 
 func (e *errorsList) Add(msg string, line int, col int) {
 	e.errors = append(e.errors, Error{Message: msg, Line: line, Column: col})
+	if e.onAdd != nil {
+		e.onAdd(msg, line, col)
+	}
 }
 
 func (p *Parser) init() error {
@@ -153,6 +159,14 @@ func (p *Parser) error() error {
 
 // Visit is the Visitor implementation.
 func (p *Parser) Visit(tree antlr.ParseTree) any {
+	value := p.visit(tree)
+	if p.values != nil {
+		p.values[tree] = value
+	}
+	return value
+}
+
+func (p *Parser) visit(tree antlr.ParseTree) any {
 	switch tree.(type) {
 	case *gen.StartContext:
 		return p.VisitStart(tree.(*gen.StartContext))
@@ -764,6 +778,9 @@ func nameAtom(name string) ast.Atom {
 // SyntaxError is called by ANTLR generated code when a syntax error is encountered.
 func (p *Parser) SyntaxError(recognizer antlr.Recognizer, offendingSymbol any, line, column int, msg string, e antlr.RecognitionException) {
 	p.errors.Add(msg, line, column)
+	if p.onSyntax != nil {
+		p.onSyntax(recognizer, offendingSymbol, line, column, msg)
+	}
 }
 
 // ReportAmbiguity implements error listener interface.
